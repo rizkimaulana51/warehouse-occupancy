@@ -75,7 +75,8 @@ function toDay(v) {
 const todayDay = () => { const d = new Date(); return utc(d.getFullYear(), d.getMonth(), d.getDate()); };
 
 // ================= PEMROSESAN =================
-const S = { stock: new Map(), dead: [], stats: null, cells: [], relokasi: [], kpi: 0, kpiAreas: {}, summary: null, filter: 'all', query: '', tab: 'floor1', file: '' };
+const S = { stock: new Map(), dead: [], stats: null, cells: [], relokasi: [], kpi: 0, kpiAreas: {}, summary: null, filter: 'all', query: '', tab: 'floor1', file: '',
+  rArea: new Set(), rRack: new Set(), rText: '', rSort: 'default', rOff: new Set() };   // filter relokasi
 
 function analyze(rows) {
   const cols = Object.keys(rows[0]);
@@ -191,13 +192,112 @@ function render() {
   renderRelokasi(); renderDead(); renderInfo(); applyFilter(); showTab(S.tab);
 }
 
+// ----- Relokasi: filter, urutan, pilih lokasi -----
+const AREAS_REL = ['Lantai 1', 'Lantai 2', 'EXT'];
+const RACK_LIST = [...'ABCDEFGH'];
+
+/** "A1.1, a 2.1  B 3.1" -> ['A 1.1','A 2.1','B 3.1'] (urutan ketikan dipertahankan, tanpa duplikat). */
+function parseList(txt) {
+  const out = [], re = /EXT\s*(\d+)\.(\d+)\.(\d+)|\b([A-H])\s*(\d+)\.(\d+)\b/gi;
+  let m;
+  while ((m = re.exec(txt))) out.push(m[1] ? `EXT ${+m[1]}.${+m[2]}.${+m[3]}` : `${m[4].toUpperCase()} ${+m[5]}.${+m[6]}`);
+  return [...new Set(out)];
+}
+function motifSummary(c) {
+  const m = new Map(); c.items.forEach(i => m.set(i.motif, (m.get(i.motif) || 0) + 1));
+  const arr = [...m].sort((a, b) => b[1] - a[1]);
+  return arr.slice(0, 4).map(([n, k]) => `${n} (${k})`).join(', ') + (arr.length > 4 ? ` +${arr.length - 4} motif lagi` : '');
+}
+
+/** Daftar relokasi setelah filter. Bila ada daftar ketikan, urutan mengikuti ketikan. */
+function relView() {
+  let rows = S.relokasi.slice();
+  if (S.rArea.size) rows = rows.filter(c => S.rArea.has(c.area));
+  if (S.rRack.size) rows = rows.filter(c => S.rRack.has(c.rack));
+  const list = parseList(S.rText), missing = [];
+  if (list.length) {
+    const pos = new Map(list.map((d, i) => [d, i]));
+    for (const d of list) {
+      const rel = S.relokasi.find(c => c.display === d), cell = [...S.byId.values()].find(c => c.display === d);
+      if (!cell) missing.push(`${d} (tidak ada di master)`);
+      else if (!rel) missing.push(`${d} (${cell.tone === 'red' ? 'sudah penuh/merah' : cell.tone === 'blue' ? 'area khusus' : 'kosong'})`);
+      else if (!rows.includes(rel)) missing.push(`${d} (tersaring filter area/rak)`);
+    }
+    rows = rows.filter(c => pos.has(c.display)).sort((a, b) => pos.get(a.display) - pos.get(b.display));
+  } else if (S.rSort === 'name') rows.sort((a, b) => a.display.localeCompare(b.display, 'id', { numeric: true }));
+  else if (S.rSort === 'asc') rows.sort((a, b) => a.roll - b.roll || a.display.localeCompare(b.display, 'id', { numeric: true }));
+  else if (S.rSort === 'desc') rows.sort((a, b) => b.roll - a.roll || a.display.localeCompare(b.display, 'id', { numeric: true }));
+  return { rows, list, missing };
+}
+const relSelected = () => relView().rows.filter(c => !S.rOff.has(c.id));
+
 function renderRelokasi() {
-  const r = S.relokasi;
-  $('#p-relokasi').innerHTML = `<article class="glass card"><div class="row"><p>${fmt(r.length)} lokasi berisi kurang dari batas SOP. Pindahkan isinya agar rak lain terisi penuh.</p>
-    <button class="btn" data-dl="relokasi" ${r.length ? '' : 'disabled'}>Download Excel relokasi</button></div>
-    ${r.length ? `<div class="wrap"><table><thead><tr><th>No</th><th>Area</th><th>Lokasi</th><th class="n">Roll</th><th class="n">Motif</th><th class="n">Batas SOP</th></tr></thead><tbody>${
-      r.map((c, i) => `<tr><td>${i + 1}</td><td>${c.area}</td><td><button class="link" data-open="${esc(c.id)}">${esc(c.display)}</button></td><td class="n">${c.roll}</td><td class="n">${c.motifs}</td><td class="n">${c.limit}</td></tr>`).join('')
-    }</tbody></table></div>` : '<p class="empty">Seluruh lokasi sudah sesuai SOP.</p>'}</article>`;
+  if (!S.relokasi.length) { $('#p-relokasi').innerHTML = '<article class="glass card"><p class="empty">Seluruh lokasi sudah sesuai SOP. Tidak ada yang perlu direlokasi.</p></article>'; return; }
+  const chips = (arr, attr) => arr.map(a => `<button class="chip" data-${attr}="${a}" aria-pressed="false">${a}</button>`).join('');
+  $('#p-relokasi').innerHTML = `<article class="glass card">
+    <div class="rfilter">
+      <div class="rline"><span class="label">Area</span><div class="chips">${chips(AREAS_REL, 'ra')}</div></div>
+      <div class="rline"><span class="label">Rak</span><div class="chips">${chips(RACK_LIST, 'rk')}</div></div>
+      <div class="rline top"><label class="label" for="rText">Lokasi tertentu</label>
+        <div class="rtext"><textarea id="rText" rows="2" placeholder="Contoh: A 1.1, A 2.1, B 3.1, B 4.1"></textarea>
+        <small>Hasil diurutkan sesuai urutan yang Anda ketik. Pisahkan dengan koma, spasi, atau baris baru.</small><small id="rNote"></small></div></div>
+      <div class="rline"><label class="label" for="rSort">Urutan</label>
+        <select id="rSort"><option value="default">Bawaan (area, roll terkecil)</option><option value="name">Nama lokasi (A-Z)</option><option value="asc">Roll sedikit ke banyak</option><option value="desc">Roll banyak ke sedikit</option></select>
+        <button class="chip" data-rreset>Reset filter</button></div>
+    </div>
+    <div class="row"><p id="rCount"></p><div style="display:flex;gap:10px;flex-wrap:wrap">
+      <button class="btn" data-dl="relokasi-pdf">Download PDF</button><button class="btn quiet" data-dl="relokasi">Download Excel</button></div></div>
+    <div id="rTable"></div></article>`;
+  updateRelokasi();
+}
+
+function updateRelokasi() {
+  if (!$('#rTable')) return;
+  const { rows, list, missing } = relView(), sel = rows.filter(c => !S.rOff.has(c.id));
+  $('#rCount').innerHTML = `<b>${sel.length}</b> dari ${rows.length} lokasi akan didownload <span style="color:var(--faint)">(total perlu relokasi: ${S.relokasi.length})</span>`;
+  document.querySelectorAll('[data-ra]').forEach(b => b.setAttribute('aria-pressed', S.rArea.has(b.dataset.ra)));
+  document.querySelectorAll('[data-rk]').forEach(b => b.setAttribute('aria-pressed', S.rRack.has(b.dataset.rk)));
+  $('#rSort').disabled = list.length > 0;
+  $('#rNote').innerHTML = list.length ? `${list.length - missing.length} dari ${list.length} lokasi ditemukan.${missing.length ? '<br>Tidak masuk: ' + esc(missing.join('; ')) : ''}` : '';
+  document.querySelectorAll('[data-dl^="relokasi"]').forEach(b => (b.disabled = !sel.length));
+  $('#rTable').innerHTML = rows.length ? `<div class="wrap"><table><thead><tr><th><input type="checkbox" id="rAll" aria-label="Pilih semua" ${sel.length === rows.length ? 'checked' : ''}></th><th>No</th><th>Area</th><th>Lokasi</th><th class="n">Roll</th><th class="n">Motif</th><th class="n">Batas</th><th>Isi lokasi</th></tr></thead><tbody>${
+    rows.map((c, i) => `<tr><td><input type="checkbox" class="rchk" data-id="${esc(c.id)}" aria-label="Pilih ${esc(c.display)}" ${S.rOff.has(c.id) ? '' : 'checked'}></td><td>${i + 1}</td><td>${c.area}</td>
+      <td><button class="link" data-open="${esc(c.id)}">${esc(c.display)}</button></td><td class="n">${c.roll}</td><td class="n">${c.motifs}</td><td class="n">${c.limit}</td>
+      <td class="isi">${esc(motifSummary(c))}</td></tr>`).join('')}</tbody></table></div>` : '<p class="empty">Tidak ada lokasi yang cocok dengan filter.</p>';
+}
+
+function relFilterText() {
+  const p = [];
+  if (S.rArea.size) p.push('Area: ' + [...S.rArea].join(', '));
+  if (S.rRack.size) p.push('Rak: ' + [...S.rRack].join(', '));
+  const l = parseList(S.rText);
+  if (l.length) p.push(`Lokasi dipilih (${l.length}): ${l.join(', ')}`);
+  return p.length ? p.join(' | ') : 'Semua area';
+}
+
+function downloadPdf(rows) {
+  if (!window.jspdf) return toast('Library PDF gagal dimuat. Periksa koneksi internet lalu muat ulang halaman.');
+  const doc = new window.jspdf.jsPDF({ unit: 'pt', format: 'a4' }), now = new Date(), p2 = n => String(n).padStart(2, '0');
+  const stamp = `${p2(now.getDate())}-${p2(now.getMonth() + 1)}-${now.getFullYear()} ${p2(now.getHours())}:${p2(now.getMinutes())}`;
+  doc.setFont('helvetica', 'bold'); doc.setFontSize(15); doc.text('DAFTAR LOKASI PRIORITAS RELOKASI', 36, 44);
+  doc.setFont('helvetica', 'normal'); doc.setFontSize(9); doc.setTextColor(90);
+  doc.text(`Dicetak: ${stamp}   |   Total: ${rows.length} lokasi   |   File: ${S.file}`, 36, 60);
+  const filt = doc.splitTextToSize(`Filter: ${relFilterText()}`, 523);
+  doc.text(filt, 36, 74);
+  doc.autoTable({
+    startY: 80 + filt.length * 10,
+    head: [['Selesai', 'No', 'Area', 'Lokasi', 'Roll', 'Motif', 'Batas', 'Isi lokasi (motif, jumlah roll)']],
+    body: rows.map((c, i) => ['', i + 1, c.area, c.display, c.roll, c.motifs, c.limit, motifSummary(c)]),
+    styles: { fontSize: 8.5, cellPadding: 4, lineColor: [190, 196, 210], lineWidth: .4, textColor: 40 },
+    headStyles: { fillColor: [53, 64, 96], textColor: 255, halign: 'center' },
+    alternateRowStyles: { fillColor: [244, 246, 250] },
+    columnStyles: { 0: { cellWidth: 38 }, 1: { cellWidth: 26, halign: 'center' }, 2: { cellWidth: 50 }, 3: { cellWidth: 58, fontStyle: 'bold' },
+      4: { cellWidth: 32, halign: 'right' }, 5: { cellWidth: 34, halign: 'right' }, 6: { cellWidth: 34, halign: 'right' } },
+    margin: { left: 36, right: 36, bottom: 40 },
+  });
+  const n = doc.internal.getNumberOfPages();
+  for (let i = 1; i <= n; i++) { doc.setPage(i); doc.setFontSize(8); doc.setTextColor(120); doc.text(`Halaman ${i} dari ${n}`, 559, 818, { align: 'right' }); }
+  doc.save(`Daftar_Relokasi_${now.getFullYear()}${p2(now.getMonth() + 1)}${p2(now.getDate())}.pdf`);
 }
 
 function renderDead() {
@@ -276,10 +376,12 @@ function save(aoa, widths, sheet, name) {
   XLSX.writeFile(wb, `${name}_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}.xlsx`);
 }
 function download(kind) {
-  if (kind === 'relokasi') {
-    if (!S.relokasi.length) return toast('Seluruh lokasi sudah sesuai SOP. Tidak ada data untuk diekspor.');
-    save([['No', 'Area', 'Nama Lokasi', 'Total Roll', 'Total Motif', 'Batas Minimum SOP', 'Status'],
-      ...S.relokasi.map((c, i) => [i + 1, c.area, c.display, c.roll, c.motifs, c.limit, 'Perlu Relokasi'])], [6, 14, 20, 12, 12, 18, 16], 'Lokasi Relokasi', 'Daftar_Lokasi_Prioritas_Relokasi');
+  if (kind === 'relokasi-pdf' || kind === 'relokasi') {
+    const rows = relSelected();
+    if (!rows.length) return toast('Tidak ada lokasi yang dipilih untuk didownload.');
+    if (kind === 'relokasi-pdf') return downloadPdf(rows);
+    save([['No', 'Area', 'Nama Lokasi', 'Total Roll', 'Total Motif', 'Batas Minimum SOP', 'Status', 'Isi lokasi'],
+      ...rows.map((c, i) => [i + 1, c.area, c.display, c.roll, c.motifs, c.limit, 'Perlu Relokasi', motifSummary(c)])], [6, 14, 20, 12, 12, 18, 16, 60], 'Lokasi Relokasi', 'Daftar_Lokasi_Prioritas_Relokasi');
   } else {
     if (!S.dead.length) return toast('Tidak ada barang deadstock untuk diekspor.');
     save([['Area', 'Lokasi', 'Barcode', 'Nama Motif', 'Nomor Container', 'Qty', 'Satuan', 'Umur (hari)'],
@@ -302,7 +404,7 @@ async function loadFile(file) {
     if (!(COL.loc in rows[0])) return error(`Kolom '${COL.loc}' tidak ditemukan. Cek header di baris pertama file.`);
     analyze(rows);
   } catch (e) { console.error(e); return error('File tidak bisa diproses. Pastikan file Excel tidak rusak dan tidak diberi password.'); }
-  Object.assign(S, { filter: 'all', query: '', deadQ: '', tab: 'floor1', file: file.name });
+  Object.assign(S, { filter: 'all', query: '', deadQ: '', tab: 'floor1', file: file.name, rArea: new Set(), rRack: new Set(), rText: '', rSort: 'default', rOff: new Set() });
   $('#search').value = '';
   $('#start').hidden = true; $('#app').hidden = false;
   $('#fileName').hidden = false; $('#fileName').textContent = `${file.name} · ${fmt(S.stats.rows)} baris`; $('#pickLabel').textContent = 'Ganti file';
@@ -319,6 +421,10 @@ document.addEventListener('click', e => {
   const tab = t.closest('[data-tab]'); if (tab) return showTab(tab.dataset.tab);
   const f = t.closest('[data-f]'); if (f) { S.filter = f.dataset.f; return applyFilter(); }
   const dl = t.closest('[data-dl]'); if (dl) return download(dl.dataset.dl);
+  const tg = (set, key) => (set.has(key) ? set.delete(key) : set.add(key), updateRelokasi());
+  const ra = t.closest('[data-ra]'); if (ra) return tg(S.rArea, ra.dataset.ra);
+  const rk = t.closest('[data-rk]'); if (rk) return tg(S.rRack, rk.dataset.rk);
+  if (t.closest('[data-rreset]')) { Object.assign(S, { rArea: new Set(), rRack: new Set(), rText: '', rSort: 'default', rOff: new Set() }); $('#rText').value = ''; $('#rSort').value = 'default'; return updateRelokasi(); }
   if (t.closest('[data-close]') || t === $('#modal')) $('#modal').close();
 });
 $('#search').addEventListener('input', e => {
@@ -330,3 +436,11 @@ $('#search').addEventListener('input', e => {
   }
 });
 document.addEventListener('input', e => { if (e.target.id === 'deadQ') { S.deadQ = e.target.value; clearTimeout(S.dt); S.dt = setTimeout(renderDead, 200); } });
+
+document.addEventListener('input', e => { if (e.target.id === 'rText') { S.rText = e.target.value; clearTimeout(S.rt); S.rt = setTimeout(updateRelokasi, 150); } });
+document.addEventListener('change', e => {
+  const t = e.target;
+  if (t.id === 'rSort') { S.rSort = t.value; updateRelokasi(); }
+  else if (t.classList.contains('rchk')) { t.checked ? S.rOff.delete(t.dataset.id) : S.rOff.add(t.dataset.id); updateRelokasi(); }
+  else if (t.id === 'rAll') { relView().rows.forEach(c => (t.checked ? S.rOff.delete(c.id) : S.rOff.add(c.id))); updateRelokasi(); }
+});
